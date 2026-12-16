@@ -14,7 +14,14 @@ use crate::session_chat_interactive::{
 /// User: "Please for permissions let's show a new red dot so user knows stuff is stuck and waiting on him to approve ... This sub thread for outdated dependeincies audit was stuck on this for a long time and i didn't know!!". A running session waits for approval while it holds the approval card a PermissionRequest hook stored (Claude, Codex, ZCode, Mastra, Droid, Kimi, Devin and the other hook agents) and its agent is not working, the same rule that puts a coordinator thread in `waiting`; a working title means the user already approved and the tool runs. An approval that exists only on the screen (a permission prompt that holds the agent's input: Copilot, Antigravity, Grok, Empryo, Cursor, and an OMP approval its hooks never announce) counts for every running session, also while its hooks say working: a coordinator's thread from the supervisor's screen reading, any session from the screen marker (`screen_shows_approval`). The flag is `awaitingApproval` on the presentation session: its row draws the red dot ahead of every other status, and its orchestrator's crew badge turns red.
 /// SEE-ALSO: server/src/coordinators/state.rs (`classify_thread_session`, `screen_waits_on_approval`), server/src/session_chat_options/detector.rs (sets the screen marker), server/src/session_chat_compacting.rs (`refresh_screen_approval_marker_from_screen`), packages/gx-core/src/sidebar_view/view.rs (`CoordinatorBadgeTone::Approval`), apps/desktop/src/app/native_sidebar/status.rs (`APPROVAL_COLOR`).
 pub fn session_awaits_approval(session: &Value, generated_at: &str) -> bool {
-    session_awaits_reported_approval(session, generated_at)
+    let pending_secret = effective_lifecycle_state(session) == "running"
+        && session
+            .get("projectId")
+            .and_then(Value::as_str)
+            .zip(session.get("sessionId").and_then(Value::as_str))
+            .is_some_and(|(pid, sid)| crate::secret_requests::has_pending_for_session(pid, sid));
+    pending_secret
+        || session_awaits_reported_approval(session, generated_at)
         || (effective_lifecycle_state(session) == "running" && screen_shows_approval(session))
 }
 

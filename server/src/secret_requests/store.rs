@@ -103,11 +103,21 @@ pub(crate) enum SecretRequestStatus {
     Cancelled,
 }
 
+/// Parent chat (e.g. a lead) that mirrors a worker's secret card so the user can answer directly.
+#[derive(Clone, Debug)]
+pub(crate) struct SecretForward {
+    pub(crate) parent_project_id: String,
+    pub(crate) parent_session_id: String,
+    pub(crate) from_thread_title: String,
+    pub(crate) from_thread_global_ref: String,
+}
+
 #[derive(Clone, Debug)]
 struct SecretRequest {
     id: String,
     project_id: String,
     session_id: String,
+    forward: Option<SecretForward>,
     label: String,
     reason: String,
     placeholder: Option<String>,
@@ -151,6 +161,15 @@ pub(crate) struct SecretRequestView {
     /// A saved request's choice, so the card can say how long it is kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) keep: Option<SecretKeep>,
+    /// Optional additive metadata set when a worker's secret card is mirrored in its lead chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from_thread_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from_thread_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from_thread_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) from_thread_global_ref: Option<String>,
 }
 
 /// What the waiting CLI gets back.
@@ -273,6 +292,13 @@ fn settle(registry: &mut Registry, now: i64) -> bool {
 }
 
 pub(crate) fn create(input: NewSecretRequest) -> Result<String, SecretRequestError> {
+    create_with_forward(input, None)
+}
+
+pub(crate) fn create_with_forward(
+    input: NewSecretRequest,
+    forward: Option<SecretForward>,
+) -> Result<String, SecretRequestError> {
     let label = clean_text(&input.label, MAX_LABEL_CHARS);
     if label.is_empty() {
         return Err(SecretRequestError::Invalid(
@@ -312,6 +338,7 @@ pub(crate) fn create(input: NewSecretRequest) -> Result<String, SecretRequestErr
             id: id.clone(),
             project_id: input.project_id,
             session_id: input.session_id,
+            forward,
             label,
             reason,
             placeholder,
@@ -337,7 +364,32 @@ pub(crate) fn session_of(id: &str) -> Option<(String, String)> {
         .map(|request| (request.project_id.clone(), request.session_id.clone()))
 }
 
-/// The requests a session's chat shows, oldest first.
+/// The parent chat `id` is mirrored in (e.g. a lead), if any.
+pub(crate) fn forwarded_parent_of(id: &str) -> Option<(String, String)> {
+    registry().requests.get(id).and_then(|request| {
+        request
+            .forward
+            .as_ref()
+            .map(|f| (f.parent_project_id.clone(), f.parent_session_id.clone()))
+    })
+}
+
+/// Whether `project_id`/`session_id` currently has a pending secret request of its own.
+pub(crate) fn has_pending_for_session(project_id: &str, session_id: &str) -> bool {
+    let mut registry = registry();
+    if settle(&mut registry, now_ms()) {
+        REGISTRY.1.notify_all();
+    }
+    registry.requests.values().any(|request| {
+        request.status == SecretRequestStatus::Pending
+            && request.project_id == project_id
+            && request.session_id == session_id
+            && !request.dismissed
+    })
+}
+
+/// The requests a session's chat shows, oldest first (its own requests plus any forwarded from
+/// linked workers).
 pub(crate) fn list_for_session(project_id: &str, session_id: &str) -> Vec<SecretRequestView> {
     let mut registry = registry();
     if settle(&mut registry, now_ms()) {
@@ -347,22 +399,42 @@ pub(crate) fn list_for_session(project_id: &str, session_id: &str) -> Vec<Secret
         .requests
         .values()
         .filter(|request| {
-            request.project_id == project_id
-                && request.session_id == session_id
-                && !request.dismissed
+            !request.dismissed
+                && ((request.project_id == project_id && request.session_id == session_id)
+                    || request.forward.as_ref().is_some_and(|f| {
+                        f.parent_project_id == project_id && f.parent_session_id == session_id
+                    }))
         })
-        .map(|request| SecretRequestView {
-            id: request.id.clone(),
-            label: request.label.clone(),
-            reason: request.reason.clone(),
-            placeholder: request.placeholder.clone(),
-            status: request.status,
-            created_at_ms: request.created_at_ms,
-            expires_at_ms: request.expires_at_ms,
-            accepts_reference: request.accepts_reference,
-            dismissible: request.status == SecretRequestStatus::Saved,
-            keep_choice: true,
-            keep: request.kept.map(|kept| kept.keep),
+        .map(|request| {
+            let is_forwarded_view =
+                !(request.project_id == project_id && request.session_id == session_id);
+            let (from_pid, from_sid, from_title, from_ref) =
+                match (is_forwarded_view, &request.forward) {
+                    (true, Some(f)) => (
+                        Some(request.project_id.clone()),
+                        Some(request.session_id.clone()),
+                        Some(f.from_thread_title.clone()),
+                        Some(f.from_thread_global_ref.clone()),
+                    ),
+                    _ => (None, None, None, None),
+                };
+            SecretRequestView {
+                id: request.id.clone(),
+                label: request.label.clone(),
+                reason: request.reason.clone(),
+                placeholder: request.placeholder.clone(),
+                status: request.status,
+                created_at_ms: request.created_at_ms,
+                expires_at_ms: request.expires_at_ms,
+                accepts_reference: request.accepts_reference,
+                dismissible: request.status == SecretRequestStatus::Saved,
+                keep_choice: true,
+                keep: request.kept.map(|kept| kept.keep),
+                from_thread_project_id: from_pid,
+                from_thread_session_id: from_sid,
+                from_thread_title: from_title,
+                from_thread_global_ref: from_ref,
+            }
         })
         .collect();
     views.sort_by(|left, right| {
@@ -388,7 +460,12 @@ pub(crate) fn answer(
     let request = registry
         .requests
         .get_mut(id)
-        .filter(|request| request.project_id == project_id && request.session_id == session_id)
+        .filter(|request| {
+            (request.project_id == project_id && request.session_id == session_id)
+                || request.forward.as_ref().is_some_and(|f| {
+                    f.parent_project_id == project_id && f.parent_session_id == session_id
+                })
+        })
         .ok_or(SecretRequestError::NotFound)?;
     if let SecretAnswer::Dismiss = answer {
         // Only a saved card closes this way; an open one is answered, the others leave alone.

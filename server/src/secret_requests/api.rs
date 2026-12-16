@@ -15,7 +15,8 @@ use axum::http::StatusCode;
 use serde_json::{json, Map, Value};
 
 use super::store::{
-    self, NewSecretRequest, SecretAnswer, SecretKeep, SecretRequestError, SecretRequestStatus,
+    self, NewSecretRequest, SecretAnswer, SecretForward, SecretKeep, SecretRequestError,
+    SecretRequestStatus,
 };
 use crate::domain::{read_domain_rpc_params, DomainStateError};
 use crate::protocol::{rpc_error, rpc_success};
@@ -138,12 +139,69 @@ fn republish(state: &AppState, project_id: &str, session_id: &str) {
     crate::server::republish_session_chat(state, project_id, session_id);
 }
 
+fn republish_with_parent(
+    state: &AppState,
+    project_id: &str,
+    session_id: &str,
+    parent: Option<&(String, String)>,
+) {
+    republish(state, project_id, session_id);
+    if let Some((parent_pid, parent_sid)) = parent {
+        if parent_pid != project_id || parent_sid != session_id {
+            republish(state, parent_pid, parent_sid);
+        }
+    }
+    if let Ok(db) = crate::storage::open_gxserver_database(&state.paths) {
+        let repo = crate::domain::DomainRepository::new(&db, state.metadata.server_id.as_str());
+        let _ = crate::server::schedule_presentation_session_delta(
+            state, &db, &repo, project_id, session_id,
+        );
+    }
+}
+
+/// Resolves a local lead parent to mirror a linked worker's secret card into.
+fn resolve_lead_forward(
+    state: &AppState,
+    project_id: &str,
+    session_id: &str,
+) -> Option<SecretForward> {
+    let db = crate::storage::open_gxserver_database(&state.paths).ok()?;
+    let link = crate::agents::lead_links::read_lead_link(&db, project_id, session_id).ok()??;
+    let lead_key = link.lead_key();
+    let repo = crate::domain::DomainRepository::new(&db, state.metadata.server_id.as_str());
+    repo.get_session(&lead_key.0, &lead_key.1).ok()??;
+    let title = repo
+        .get_session(project_id, session_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s.get("title").and_then(Value::as_str).map(str::to_string))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| session_id.to_string());
+    let global_ref = crate::ids::create_global_session_ref(
+        state.metadata.server_id.as_str(),
+        project_id,
+        session_id,
+    );
+    Some(SecretForward {
+        parent_project_id: lead_key.0,
+        parent_session_id: lead_key.1,
+        from_thread_title: title,
+        from_thread_global_ref: global_ref,
+    })
+}
+
 /// Tells every client when the request's card changes (it times out, its CLI stops asking, it is
 /// answered) and once more when gxserver drops it, without waiting for some other frame.
 ///
 /// CDXC:Secrets 2026-11-30 WHY:
 /// The review of #913 found a saved card nobody collected stayed on every screen after gxserver dropped it at the request's deadline: this watch stopped 35 seconds after the card closed, so no frame said it was gone, and Got it answered "no longer exists". It now follows the request until it leaves the session's list.
-fn watch(state: Arc<AppState>, id: String, project_id: String, session_id: String) {
+fn watch(
+    state: Arc<AppState>,
+    id: String,
+    project_id: String,
+    session_id: String,
+    parent: Option<(String, String)>,
+) {
     tokio::spawn(async move {
         let mut last = Some(SecretRequestStatus::Pending);
         loop {
@@ -153,7 +211,7 @@ fn watch(state: Arc<AppState>, id: String, project_id: String, session_id: Strin
                 .find(|view| view.id == id)
                 .map(|view| view.status);
             if now != last {
-                republish(&state, &project_id, &session_id);
+                republish_with_parent(&state, &project_id, &session_id, parent.as_ref());
             }
             if now.is_none() {
                 return;
@@ -176,19 +234,26 @@ fn create(
         .and_then(Value::as_u64)
         .map(Duration::from_millis)
         .unwrap_or(store::DEFAULT_TIMEOUT);
-    let id = store::create(NewSecretRequest {
-        project_id: project_id.clone(),
-        session_id: session_id.clone(),
-        label: text(params, "label").unwrap_or_default(),
-        reason: text(params, "reason").unwrap_or_default(),
-        placeholder: text(params, "placeholder"),
-        accepts_reference: crate::secret_providers::has_one_password(&state.paths),
-        timeout,
-    })
+    let forward = resolve_lead_forward(state, &project_id, &session_id);
+    let parent = forward
+        .as_ref()
+        .map(|f| (f.parent_project_id.clone(), f.parent_session_id.clone()));
+    let id = store::create_with_forward(
+        NewSecretRequest {
+            project_id: project_id.clone(),
+            session_id: session_id.clone(),
+            label: text(params, "label").unwrap_or_default(),
+            reason: text(params, "reason").unwrap_or_default(),
+            placeholder: text(params, "placeholder"),
+            accepts_reference: crate::secret_providers::has_one_password(&state.paths),
+            timeout,
+        },
+        forward,
+    )
     .map_err(request_error)?;
     sweep_saved_files(&state.paths);
-    republish(state, &project_id, &session_id);
-    watch(state.clone(), id.clone(), project_id, session_id);
+    republish_with_parent(state, &project_id, &session_id, parent.as_ref());
+    watch(state.clone(), id.clone(), project_id, session_id, parent);
     // `id` too: the `ghostex` CLI's reply carries the RPC call's own `requestId` in place of ours.
     Ok(json!({ "requestId": id, "id": id, "status": "pending" }))
 }
@@ -224,8 +289,9 @@ async fn wait(
         .await
         .map_err(|_| DomainStateError::corrupt_state("The secret request stopped unexpectedly."))?
         .map_err(request_error)?;
+    let parent = store::forwarded_parent_of(&id);
     if outcome.status != SecretRequestStatus::Pending {
-        republish(state, &project_id, &session_id);
+        republish_with_parent(state, &project_id, &session_id, parent.as_ref());
     }
     let mut result = json!({ "requestId": id, "status": status_text(outcome.status) });
     if let Some(file) = outcome.file {
@@ -253,9 +319,10 @@ fn cancel(
         return Ok(json!({ "requestId": id, "cancelled": false }));
     };
     require_own_session(caller, &project_id, &session_id)?;
+    let parent = store::forwarded_parent_of(&id);
     let cancelled = store::cancel(&id);
     if cancelled {
-        republish(state, &project_id, &session_id);
+        republish_with_parent(state, &project_id, &session_id, parent.as_ref());
     }
     Ok(json!({ "requestId": id, "cancelled": cancelled }))
 }
@@ -305,6 +372,8 @@ async fn answer(
             ))
         }
     };
+    let owner_session = store::session_of(&id);
+    let parent_session = store::forwarded_parent_of(&id);
     let paths = state.paths.clone();
     let (answer_project, answer_session, answer_id) =
         (project_id.clone(), session_id.clone(), id.clone());
@@ -328,7 +397,11 @@ async fn answer(
     })
     .await
     .map_err(|_| DomainStateError::corrupt_state("The secret request stopped unexpectedly."))??;
-    republish(state, &project_id, &session_id);
+    if let Some((owner_pid, owner_sid)) = owner_session {
+        republish_with_parent(state, &owner_pid, &owner_sid, parent_session.as_ref());
+    } else {
+        republish(state, &project_id, &session_id);
+    }
     Ok(json!({ "requestId": id, "ok": true }))
 }
 

@@ -136,6 +136,8 @@ struct RetireCaller {
     title: String,
     /// Present when `session` is an unresolved worker thread of this coordinator.
     coordinator: Option<(String, String)>,
+    /// Present when `session` is a linked worker of this local lead.
+    lead: Option<(String, String)>,
 }
 
 fn resolve_retire_caller(
@@ -156,6 +158,14 @@ fn resolve_retire_caller(
         .flatten()
         .filter(|t| !t.is_resolved())
         .map(|t| t.coordinator_key());
+    let lead = if coordinator.is_none() {
+        crate::agents::lead_links::read_lead_link(db, project_id, session_id)
+            .ok()
+            .flatten()
+            .map(|l| l.lead_key())
+    } else {
+        None
+    };
     let repo = crate::domain::DomainRepository::new(db, state.metadata.server_id.as_str());
     let title = repo
         .get_session(project_id, session_id)
@@ -168,6 +178,7 @@ fn resolve_retire_caller(
         session: (project_id.clone(), session_id.clone()),
         title,
         coordinator,
+        lead,
     })
 }
 
@@ -222,6 +233,9 @@ fn page_ids_for_source_path(
         if let Some(coord) = &caller.coordinator {
             scan_session(coord);
         }
+        if let Some(lead) = &caller.lead {
+            scan_session(lead);
+        }
         return ids;
     }
     let pages_dir = dir.join("visual-pages");
@@ -259,12 +273,16 @@ fn authorize_retire(
     if publisher == Some(&caller.session) || chats.contains(&caller.session) {
         return Ok(false);
     }
-    // A coordinator may retire any page owned by one of its threads (active or resolved).
+    // A coordinator or lead may retire any page owned by one of its threads / linked workers.
     if let Some((pub_pid, pub_sid)) = publisher {
         if crate::coordinators::read_thread(db, pub_pid, pub_sid)
             .ok()
             .flatten()
             .is_some_and(|t| t.coordinator_key() == caller.session)
+            || crate::agents::lead_links::read_lead_link(db, pub_pid, pub_sid)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.lead_key() == caller.session)
         {
             return Ok(false);
         }
@@ -281,6 +299,10 @@ fn authorize_retire(
                 .ok()
                 .flatten()
                 .is_some_and(|t| t.coordinator_key() == caller.session)
+                || crate::agents::lead_links::read_lead_link(db, fp, fs)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| l.lead_key() == caller.session)
             {
                 return Ok(false);
             }

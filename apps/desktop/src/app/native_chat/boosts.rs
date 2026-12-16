@@ -1552,7 +1552,7 @@ fn preview_art(kind: &str, prompt: &str, p: &ChatAppearance) -> AnyElement {
                     )
             }))
             .into_any_element(),
-        "map" | "workers" | "swarm" | "worktree" => div()
+        "map" | "lead" | "workers" | "swarm" | "worktree" => div()
             .size_full()
             .flex()
             .flex_col()
@@ -1570,6 +1570,7 @@ fn preview_art(kind: &str, prompt: &str, p: &ChatAppearance) -> AnyElement {
                     .border_color(if kind == "map" { strong } else { tone })
                     .child(small(
                         match kind {
+                            "lead" => "Lead · hands-on",
                             "workers" => "Coordinator",
                             "swarm" => "Swarm · tracker",
                             "worktree" => "main",
@@ -1582,6 +1583,7 @@ fn preview_art(kind: &str, prompt: &str, p: &ChatAppearance) -> AnyElement {
             .child(
                 div().flex().gap(px(8.0 * s)).children(
                     match kind {
+                        "lead" => vec!["Worker 1", "Worker 2"],
                         "workers" => vec!["Worker 1", "Worker 2", "Worker 3"],
                         "swarm" => vec!["PR #1", "PR #2", "PR #3"],
                         "worktree" => vec!["boost/onboarding"],

@@ -64,6 +64,7 @@ mod hidden_input;
 mod hookless_activity;
 mod import_chats;
 pub mod launchers;
+mod lead;
 mod mcp_stdio;
 mod message;
 mod move_project_folder;
@@ -267,6 +268,8 @@ const HELP_GATE_EXCLUDED: &[&str] = &[
     "grokbot",
     "cloud",
     "coordinator",
+    "lead",
+    "leads",
     "orchestrator",
     "automations",
     "bd",
@@ -429,6 +432,8 @@ fn is_known_command(name: &str) -> bool {
         "grokbot",
         "cloud",
         "coordinator",
+        "lead",
+        "leads",
         "orchestrator",
         "role",
         "cleanup",
@@ -689,6 +694,7 @@ fn run_command(name: &str, args: &[String]) -> CliResult<()> {
             agentbox_cli::run(args)
         }
         "agents" => agents::run(args),
+        "lead" | "leads" => lead::run(args),
         "computer-code" => computer_code::run(args),
         "computers" => computers::run(args),
         "project" => project_status::run(args),
